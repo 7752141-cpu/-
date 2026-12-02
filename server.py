@@ -39,7 +39,7 @@ async def vision(kind: str, req: ImageRequest):
     if kind == 'recipe':
         instructions = '''Ты распознаёшь рукописные рецепты автомобильной краски. Верни ТОЛЬКО JSON объект: {"color_code":"", "color_name":"", "parts":[{"code":"118","grams":116.4}], "warnings":[]}. Прочитай КАЖДУЮ строку; коды пигментов обычно 01,100,108,118,124,148,146,310,390,340 и т.п. Префиксы BC/CL/CLT не включай в code, но различай их при чтении. Десятичные разделители точка и запятая. Никаких придуманных значений: сомнительные строки вынеси в warnings, не подставляй цифры. Не перепутай цифры 0, 6, 8, 9. Известные коды прайса: ''' + ', '.join(req.codes)
     else:
-        instructions = '''Распознай прайс автомобильных пигментов с фотографии. Верни ТОЛЬКО JSON объект {"items":[{"code":"118","name":"BC Базовый белый Challenger BC 3,5","pack":3.5,"price":1377892,"density":1}],"warnings":[]}. Price — стоимость всей упаковки в сумах с НДС, pack — литры из конца наименования (например BC 3,5 = 3.5 литра, BC 1 = 1 литр). НЕ путай колонку Количество (обычно 1 шт) с объёмом упаковки. Сохраняй названия, коды и цены. Не угадывай нечитабельные строки: добавь предупреждение. density=1 условно.'''
+        instructions = '''Распознай прайс автомобильных пигментов с фотографии. Верни ТОЛЬКО JSON объект {"items":[{"code":"118","name":"BC Базовый белый Challenger BC 3,5","pack":3.5,"price":1377892,"density":null}],"warnings":[]}. Price — стоимость всей упаковки в сумах с НДС. Pack — объём упаковки в литрах. Не путай количество упаковок с объёмом. Сохраняй оригинальные артикулы полностью, включая буквы и начальные нули, как строки JSON. Плотность указывай только если она явно указана в кг/л или г/мл. Если плотность отсутствует, возвращай null. Не придумывай значения. Нечитабельные строки добавляй в warnings.'''
     try:
         client = AsyncOpenAI(api_key=os.environ['OPENAI_API_KEY'])
         result = await client.chat.completions.create(model=os.getenv('OPENAI_VISION_MODEL','gpt-4.1-mini'), temperature=0, response_format={'type':'json_object'}, messages=[{'role':'system','content':instructions},{'role':'user','content':[{'type':'text','text':'Распознай все видимые строки точно, без догадок.'},{'type':'image_url','image_url':{'url':f'data:{req.mime};base64,{req.image}','detail':'high'}}]}], timeout=75)
@@ -52,14 +52,30 @@ async def vision(kind: str, req: ImageRequest):
                 if code and 0 < grams < 100000:
                     parts.append({'code':code,'grams':grams})
             return {'parts':parts,'color_code':str(data.get('color_code',''))[:80],'color_name':str(data.get('color_name',''))[:120],'warnings':data.get('warnings',[])}
-        items=[]
-        for p in data.get('items',[]):
-            code=re.sub(r'\D','',str(p.get('code','')))
-            pack=float(str(p.get('pack',0)).replace(',','.'))
-            price=float(str(p.get('price',0)).replace(',','.'))
-            if code and pack>0 and price>=0:
-                items.append({'code':code,'name':str(p.get('name',''))[:250], 'pack':pack,'price':price,'density':1})
-        return {'items':items,'warnings':data.get('warnings',[])}
+        items = []
+        warnings = list(data.get('warnings') or [])
+        for p in data.get('items', []):
+            code = str(p.get('code') or '').strip()
+            name = str(p.get('name') or '').strip()[:250]
+            try:
+                pack = float(str(p.get('pack')).replace(',', '.'))
+                price = float(str(p.get('price')).replace(',', '.'))
+                if not code or not name or not (0 < pack < float('inf')) or not (0 <= price < float('inf')):
+                    raise ValueError()
+            except (ValueError, TypeError):
+                warnings.append(f'Проверьте артикул, название, фасовку и цену: {code}')
+                continue
+            item = {'code': code, 'name': name, 'pack': pack, 'price': price}
+            if p.get('density') is not None:
+                try:
+                    density = float(str(p['density']).replace(',', '.'))
+                    if not (0 < density < float('inf')):
+                        raise ValueError()
+                    item['density'] = density
+                except (ValueError, TypeError):
+                    warnings.append(f'Проверьте плотность: {code}')
+            items.append(item)
+        return {'items': items, 'warnings': warnings}
     except Exception as exc:
         raise HTTPException(502, 'Ошибка ИИ-распознавания. Повторите попытку или проверьте настройки сервера.') from exc
 from supabase import create_client
@@ -147,12 +163,36 @@ def load_data():
             "*"
         ).eq("id", "main").execute().data
 
+        suppliers = db.table("suppliers").select(
+            "*"
+        ).order("name").execute().data
+
+        supplier_prices = []
+        offset = 0
+        page_size = 500
+
+        while True:
+            batch = db.table("supplier_prices").select(
+                "*"
+            ).order("id").range(
+                offset, offset + page_size - 1
+            ).execute().data
+
+            supplier_prices.extend(batch)
+
+            if len(batch) < page_size:
+                break
+
+            offset += page_size
+
         return {
             "ok": True,
             "recipes": recipes,
             "recipe_items": items,
             "pigments": pigments,
-            "app_settings": settings[0] if settings else {}
+            "app_settings": settings[0] if settings else {},
+            "suppliers": suppliers,
+            "supplier_prices": supplier_prices
         }
 
     except Exception as exc:
@@ -160,7 +200,6 @@ def load_data():
         raise HTTPException(
             500, "Ошибка загрузки данных"
         )
-
 
 
 from uuid import UUID
@@ -261,6 +300,303 @@ class PigmentInput(BaseModel):
         default=None, gt=0, allow_inf_nan=False
     )
 
+class SupplierInput(BaseModel):
+    id: str | None = None
+    name: str = Field(min_length=1)
+    is_active: bool = True
+
+
+class SupplierPriceInput(BaseModel):
+    supplier_id: str = Field(min_length=1)
+    original_code: str = Field(min_length=1)
+    alternative_code: str | None = None
+    name: str = Field(min_length=1)
+    pack: float = Field(gt=0, allow_inf_nan=False)
+    price: float = Field(ge=0, allow_inf_nan=False)
+    density: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+
+
+class SupplierPriceImportInput(BaseModel):
+    supplier_id: str = Field(min_length=1)
+    items: list[SupplierPriceInput]
+@app.post("/api/suppliers/save")
+def save_supplier(data: SupplierInput):
+    try:
+        db = get_db()
+        name = data.name.strip()
+
+        if not name:
+            raise HTTPException(
+                400, "Укажите название поставщика"
+            )
+
+        row = {
+            "name": name,
+            "is_active": data.is_active,
+            "updated_at": "now()"
+        }
+
+        if data.id:
+            existing = db.table("suppliers").select(
+                "*"
+            ).eq("id", data.id).execute().data
+
+            if not existing:
+                raise HTTPException(
+                    404, "Поставщик не найден"
+                )
+
+            if existing[0]["is_base"] and not data.is_active:
+                raise HTTPException(
+                    400, "Базового поставщика нельзя архивировать"
+                )
+
+            result = db.table("suppliers").update(
+                row
+            ).eq("id", data.id).execute()
+
+        else:
+            row["is_base"] = False
+
+            result = db.table("suppliers").insert(
+                row
+            ).execute()
+
+        return {
+            "ok": True,
+            "supplier": result.data[0]
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        print(
+            "SAVE SUPPLIER ERROR:",
+            type(exc).__name__,
+            flush=True
+        )
+        raise HTTPException(
+            500, "Ошибка сохранения поставщика"
+        )
+@app.post("/api/supplier-prices/save")
+def save_supplier_price(data: SupplierPriceInput):
+    try:
+        db = get_db()
+
+        code = data.original_code.strip()
+        name = data.name.strip()
+
+        if not code or not name:
+            raise HTTPException(
+                400, "Укажите артикул и название"
+            )
+
+        suppliers = db.table("suppliers").select(
+            "*"
+        ).eq("id", data.supplier_id).execute().data
+
+        if not suppliers:
+            raise HTTPException(
+                404, "Поставщик не найден"
+            )
+
+        if not suppliers[0]["is_active"]:
+            raise HTTPException(
+                400, "Поставщик находится в архиве"
+            )
+
+        existing = db.table("supplier_prices").select(
+            "*"
+        ).eq(
+            "supplier_id", data.supplier_id
+        ).eq(
+            "original_code", code
+        ).execute().data
+
+        old = existing[0] if existing else {}
+
+        alternative = (
+            data.alternative_code.strip()
+            if data.alternative_code is not None
+            else old.get("alternative_code", code)
+        )
+
+        if not alternative:
+            raise HTTPException(
+                400, "Альтернативный артикул не может быть пустым"
+            )
+
+        if suppliers[0]["is_base"] and alternative != code:
+            raise HTTPException(
+                400, "У базового поставщика артикулы должны совпадать"
+            )
+
+        duplicates = db.table("supplier_prices").select(
+            "original_code"
+        ).eq(
+            "supplier_id", data.supplier_id
+        ).eq(
+            "alternative_code", alternative
+        ).neq(
+            "original_code", code
+        ).execute().data
+
+        if duplicates:
+            raise HTTPException(
+                409, "Альтернативный артикул уже используется"
+            )
+
+        row = {
+            "supplier_id": data.supplier_id,
+            "original_code": code,
+            "alternative_code": alternative,
+            "name": name,
+            "pack": data.pack,
+            "price": data.price,
+            "density": (
+                data.density
+                if data.density is not None
+                else old.get("density") or 1
+            ),
+            "updated_at": "now()"
+        }
+
+        result = db.table("supplier_prices").upsert(
+            row,
+            on_conflict="supplier_id,original_code"
+        ).execute()
+
+        return {
+            "ok": True,
+            "pigment": result.data[0]
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        print(
+            "SAVE SUPPLIER PRICE ERROR:",
+            type(exc).__name__,
+            flush=True
+        )
+        raise HTTPException(
+            500, "Ошибка сохранения позиции прайса"
+        )
+@app.post("/api/supplier-prices/import")
+def import_supplier_prices(data: SupplierPriceImportInput):
+    try:
+        if not data.items:
+            raise HTTPException(
+                400, "Прайс не содержит позиций"
+            )
+
+        codes = set()
+
+        for item in data.items:
+            if item.supplier_id != data.supplier_id:
+                raise HTTPException(
+                    400, "Поставщики не совпадают"
+                )
+
+            code = item.original_code.strip()
+
+            if not code or not item.name.strip():
+                raise HTTPException(
+                    400, "Укажите артикул и название"
+                )
+
+            if code in codes:
+                raise HTTPException(
+                    400, f"Дубликат артикула: {code}"
+                )
+
+            codes.add(code)
+
+        saved = []
+        errors = []
+
+        for item in data.items:
+            try:
+                result = save_supplier_price(item)
+                saved.append(result["pigment"])
+
+            except HTTPException as exc:
+                errors.append({
+                    "code": item.original_code,
+                    "error": exc.detail
+                })
+
+        return {
+            "ok": len(errors) == 0,
+            "total": len(data.items),
+            "saved_count": len(saved),
+            "error_count": len(errors),
+            "items": saved,
+            "errors": errors
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        print(
+            "IMPORT SUPPLIER PRICES ERROR:",
+            type(exc).__name__,
+            flush=True
+        )
+        raise HTTPException(
+            500, "Ошибка импорта прайса"
+        )
+class SupplierPriceDeleteInput(BaseModel):
+    supplier_id: str = Field(min_length=1)
+    original_code: str = Field(min_length=1)
+
+
+@app.post("/api/supplier-prices/delete")
+def delete_supplier_price(data: SupplierPriceDeleteInput):
+    try:
+        db = get_db()
+
+        code = data.original_code.strip()
+
+        if not code:
+            raise HTTPException(
+                400, "Укажите артикул"
+            )
+
+        result = db.table("supplier_prices").delete().eq(
+            "supplier_id", data.supplier_id
+        ).eq(
+            "original_code", code
+        ).execute()
+
+        if not result.data:
+            raise HTTPException(
+                404, "Пигмент не найден"
+            )
+
+        return {
+            "ok": True,
+            "deleted_code": code,
+            "supplier_id": data.supplier_id
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        print(
+            "DELETE SUPPLIER PRICE ERROR:",
+            type(exc).__name__,
+            flush=True
+        )
+        raise HTTPException(
+            500, "Ошибка удаления позиции прайса"
+        )
 
 @app.post("/api/pigments/save")
 def save_pigment(data: PigmentInput):
