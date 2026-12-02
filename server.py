@@ -144,29 +144,36 @@ def get_db():
 
 @app.get("/api/data")
 def load_data():
+    stage = "get_db"
     try:
         db = get_db()
 
+        stage = "recipes"
         recipes = db.table("recipes").select(
             "*"
         ).execute().data
 
+        stage = "recipe_items"
         items = db.table("recipe_items").select(
             "*"
         ).execute().data
 
+        stage = "pigments"
         pigments = db.table("pigments").select(
             "*"
         ).execute().data
 
+        stage = "app_settings"
         settings = db.table("app_settings").select(
             "*"
         ).eq("id", "main").execute().data
 
+        stage = "suppliers"
         suppliers = db.table("suppliers").select(
             "*"
         ).order("name").execute().data
 
+        stage = "supplier_prices"
         supplier_prices = []
         offset = 0
         page_size = 500
@@ -196,7 +203,16 @@ def load_data():
         }
 
     except Exception as exc:
-        print("LOAD DATA ERROR:", type(exc).__name__, flush=True)
+        print(
+            "LOAD DATA ERROR:",
+            "STAGE:", stage,
+            "TYPE:", type(exc).__name__,
+            "CODE:", getattr(exc, "code", None),
+            "MESSAGE:", getattr(exc, "message", None),
+            "DETAILS:", getattr(exc, "details", None),
+            "HINT:", getattr(exc, "hint", None),
+            flush=True
+        )
         raise HTTPException(
             500, "Ошибка загрузки данных"
         )
